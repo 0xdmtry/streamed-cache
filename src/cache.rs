@@ -1,3 +1,4 @@
+use futures::StreamExt;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -29,5 +30,49 @@ impl StreamCache {
     where
         T: Api + Send + Sync + 'static,
     {
+        let api = Arc::new(api);
+
+        let results_for_sub = Arc::clone(&self.results);
+        let results_for_fetch = Arc::clone(&self.results);
+
+        // Consuming updates immidiatly
+        {
+            let api_sub = Arc::clone(&api);
+            tokio::spawn(async move {
+                let mut stream = api_sub.subscribe().await;
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok((city, temp)) => {
+                            if let Ok(mut map) = results_for_sub.lock() {
+                                map.insert(city, temp);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("subscribe error: {e}");
+                        }
+                    }
+                }
+            });
+        }
+
+        // run concurrently; fill only missing keys
+        {
+            let api_fetch = Arc::clone(&api);
+
+            tokio::spawn(async move {
+                match api_fetch.fetch().await {
+                    Ok(snapshot) => {
+                        if let Ok(mut map) = results_for_fetch.lock() {
+                            for (city, temp) in snapshot {
+                                map.entry(city).or_insert(temp);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("fetch error: {e}");
+                    }
+                }
+            });
+        }
     }
 }
