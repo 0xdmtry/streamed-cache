@@ -25,7 +25,7 @@ impl Api for DemoApi {
             Ok(("London".to_string(), 27)),
             Ok(("Paris".to_string(), 32)), // should overwrite over fetch's 31
         ];
-        stream::iter(updates).boxed()
+        stream::iter(updates).chain(stream::pending()).boxed()
     }
 }
 
