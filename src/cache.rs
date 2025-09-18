@@ -1,35 +1,44 @@
-use futures::StreamExt;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::Duration,
 };
+
+use std::sync::atomic::AtomicBool;
+use tokio::sync::mpsc;
 
 use crate::types::{City, RetryLimits, Temperature};
 use crate::Api;
 
+use crate::workers::{spawn_fetch_bootstrap, spawn_miss_aggregator, spawn_subscribe_worker};
+
 pub struct StreamCache {
     pub(crate) results: Arc<Mutex<HashMap<City, Temperature>>>,
     retry_limits: RetryLimits,
+    miss_tx: mpsc::Sender<City>,
 }
 
 impl StreamCache {
     pub fn new(api: impl Api) -> Self {
+        let (miss_tx, miss_rx) = mpsc::channel(1024);
+
         let instance = Self {
             results: Arc::new(Mutex::new(HashMap::new())),
             retry_limits: RetryLimits::infinite(), // default — no bounds
+            miss_tx,
         };
-        instance.update_in_background(api);
+        instance.update_in_background_with_rx(api, miss_rx);
         instance
     }
 
     // Constructor to set bounds for the retry
     pub fn with_retry_limits(api: impl Api, limits: RetryLimits) -> Self {
+        let (miss_tx, miss_rx) = mpsc::channel(1024);
         let instance = Self {
             results: Arc::new(Mutex::new(HashMap::new())),
             retry_limits: limits,
+            miss_tx,
         };
-        instance.update_in_background(api);
+        instance.update_in_background_with_rx(api, miss_rx);
         instance
     }
 
@@ -38,7 +47,26 @@ impl StreamCache {
         map.get(key).copied()
     }
 
+    pub fn get_or_enqueue(&self, city: &str) -> Result<Temperature, City> {
+        if let Some(t) = self.get(city) {
+            Ok(t)
+        } else {
+            let _ = self.request_city(city);
+            Err(city.to_string())
+        }
+    }
+
+    /// Legacy: spawns new workers. Prefer constructors; don't call twice
     pub fn update_in_background<T>(&self, api: T)
+    where
+        T: Api + Send + Sync + 'static,
+    {
+        // for back-compat: create a throwaway channel we won't expose
+        let (_, rx) = mpsc::channel(1);
+        self.update_in_background_with_rx(api, rx);
+    }
+
+    fn update_in_background_with_rx<T>(&self, api: T, miss_rx: mpsc::Receiver<City>)
     where
         T: Api + Send + Sync + 'static,
     {
@@ -48,142 +76,26 @@ impl StreamCache {
         let results_for_sub = Arc::clone(&self.results);
         let results_for_fetch = Arc::clone(&self.results);
 
-        Self::spawn_subscribe_worker::<T>(Arc::clone(&api), results_for_sub, limits);
-        Self::spawn_fetch_bootstrap::<T>(Arc::clone(&api), results_for_fetch, limits);
+        // shared flag to prevent parallel fetches (bootstrap or extra)
+        let fetch_inflight = Arc::new(AtomicBool::new(false));
+
+        spawn_subscribe_worker::<T>(Arc::clone(&api), results_for_sub, limits);
+        spawn_fetch_bootstrap::<T>(
+            Arc::clone(&api),
+            Arc::clone(&results_for_fetch),
+            limits,
+            Arc::clone(&fetch_inflight),
+        );
+        spawn_miss_aggregator::<T>(
+            Arc::clone(&api),
+            Arc::clone(&results_for_fetch),
+            limits,
+            fetch_inflight,
+            miss_rx,
+        );
     }
 
-    fn spawn_subscribe_worker<T>(
-        api: Arc<T>,
-        results_for_sub: Arc<Mutex<HashMap<City, Temperature>>>,
-        limits: RetryLimits,
-    ) where
-        T: Api + Send + Sync + 'static,
-    {
-        tokio::spawn(async move {
-            let backoff_floor = Duration::from_millis(100);
-            let backoff_ceil = Duration::from_millis(5_000);
-
-            let mut attempt: u32 = 0;
-            let mut sub_retries: u32 = 0; // count backoff events
-
-            loop {
-                let mut stream = api.subscribe().await;
-
-                let mut made_progress = false;
-
-                let mut had_error = false;
-
-                // consume the stream; break out to re-subscribe on error or end
-                while let Some(item) = stream.next().await {
-                    match item {
-                        Ok((city, temp)) => {
-                            made_progress = true;
-                            let mut map = results_for_sub.lock().unwrap_or_else(|p| p.into_inner());
-                            map.insert(city, temp);
-                        }
-                        Err(e) => {
-                            eprintln!("subscribe error: {e}");
-                            had_error = true;
-                            break;
-                        }
-                    }
-                }
-
-                if had_error || !made_progress {
-                    if Self::do_backoff(
-                        &mut attempt,
-                        &mut sub_retries,
-                        limits.max_subscribe_retries,
-                        backoff_floor,
-                        backoff_ceil,
-                    )
-                    .await
-                    {
-                        eprintln!(
-                            "subscribe: retry limit has been reached; stopping re-subscribe loop"
-                        );
-                        break;
-                    }
-                } else {
-                    attempt = 0;
-                    tokio::task::yield_now().await;
-                }
-            }
-        });
-    }
-
-    fn spawn_fetch_bootstrap<T>(
-        api: Arc<T>,
-        results_for_fetch: Arc<Mutex<HashMap<City, Temperature>>>,
-        limits: RetryLimits,
-    ) where
-        T: Api + Send + Sync + 'static,
-    {
-        tokio::spawn(async move {
-            let backoff_floor = Duration::from_millis(100);
-            let backoff_ceil = Duration::from_millis(5_000);
-
-            let mut attempt: u32 = 0;
-            let mut fetch_retries: u32 = 0; // backoff count on the fetch
-
-            loop {
-                match api.fetch().await {
-                    Ok(snapshot) => {
-                        let mut map = results_for_fetch.lock().unwrap_or_else(|p| p.into_inner());
-                        for (city, temp) in snapshot {
-                            map.entry(city).or_insert(temp);
-                        }
-
-                        break; // bootstrap done
-                    }
-                    Err(e) => {
-                        eprintln!("fetch error: {e}");
-                        if Self::do_backoff(
-                            &mut attempt,
-                            &mut fetch_retries,
-                            limits.max_fetch_retries,
-                            backoff_floor,
-                            backoff_ceil,
-                        )
-                        .await
-                        {
-                            eprintln!(
-                                "fetch: retry limit has been reached; stopping re-fetch loop"
-                            );
-                            break; // stop retrying; cache runs subscribe-only
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    #[inline]
-    async fn do_backoff(
-        attempt: &mut u32,
-        retries: &mut u32,
-        max_retries: Option<u32>,
-        floor: Duration,
-        ceil: Duration,
-    ) -> bool {
-        if let Some(max) = max_retries {
-            if *retries >= max {
-                return true;
-            }
-        }
-
-        let a = *attempt;
-        let factor = 1u32 << a.min(10);
-        let mut delay = floor.saturating_mul(factor);
-        if delay > ceil {
-            delay = ceil;
-        }
-
-        tokio::time::sleep(delay).await;
-
-        *attempt = attempt.saturating_add(1);
-        *retries = retries.saturating_add(1);
-
-        false
+    pub fn request_city(&self, city: &str) -> bool {
+        self.miss_tx.try_send(city.to_string()).is_ok()
     }
 }
