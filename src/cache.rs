@@ -48,104 +48,114 @@ impl StreamCache {
         let results_for_sub = Arc::clone(&self.results);
         let results_for_fetch = Arc::clone(&self.results);
 
-        // subscription-first: drive the subscription; re-subscribe on error/end with backoff
-        {
-            let api_sub = Arc::clone(&api);
+        Self::spawn_subscribe_worker::<T>(Arc::clone(&api), results_for_sub, limits);
+        Self::spawn_fetch_bootstrap::<T>(Arc::clone(&api), results_for_fetch, limits);
+    }
 
-            tokio::spawn(async move {
-                let backoff_floor = Duration::from_millis(100);
-                let backoff_ceil = Duration::from_millis(5_000);
+    fn spawn_subscribe_worker<T>(
+        api: Arc<T>,
+        results_for_sub: Arc<Mutex<HashMap<City, Temperature>>>,
+        limits: RetryLimits,
+    ) where
+        T: Api + Send + Sync + 'static,
+    {
+        tokio::spawn(async move {
+            let backoff_floor = Duration::from_millis(100);
+            let backoff_ceil = Duration::from_millis(5_000);
 
-                let mut attempt: u32 = 0;
-                let mut sub_retries: u32 = 0; // count backoff events
+            let mut attempt: u32 = 0;
+            let mut sub_retries: u32 = 0; // count backoff events
 
-                loop {
-                    let mut stream = api_sub.subscribe().await;
+            loop {
+                let mut stream = api.subscribe().await;
 
-                    let mut made_progress = false;
+                let mut made_progress = false;
 
-                    let mut had_error = false;
+                let mut had_error = false;
 
-                    // consume the stream; break out to re-subscribe on error or end
-                    while let Some(item) = stream.next().await {
-                        match item {
-                            Ok((city, temp)) => {
-                                made_progress = true;
-                                let mut map =
-                                    results_for_sub.lock().unwrap_or_else(|p| p.into_inner());
-                                map.insert(city, temp);
-                            }
-                            Err(e) => {
-                                eprintln!("subscribe error: {e}");
-                                had_error = true;
-                                break;
-                            }
+                // consume the stream; break out to re-subscribe on error or end
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok((city, temp)) => {
+                            made_progress = true;
+                            let mut map = results_for_sub.lock().unwrap_or_else(|p| p.into_inner());
+                            map.insert(city, temp);
+                        }
+                        Err(e) => {
+                            eprintln!("subscribe error: {e}");
+                            had_error = true;
+                            break;
                         }
                     }
+                }
 
-                    if had_error || !made_progress {
+                if had_error || !made_progress {
+                    if Self::do_backoff(
+                        &mut attempt,
+                        &mut sub_retries,
+                        limits.max_subscribe_retries,
+                        backoff_floor,
+                        backoff_ceil,
+                    )
+                    .await
+                    {
+                        eprintln!(
+                            "subscribe: retry limit has been reached; stopping re-subscribe loop"
+                        );
+                        break;
+                    }
+                } else {
+                    attempt = 0;
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+    }
+
+    fn spawn_fetch_bootstrap<T>(
+        api: Arc<T>,
+        results_for_fetch: Arc<Mutex<HashMap<City, Temperature>>>,
+        limits: RetryLimits,
+    ) where
+        T: Api + Send + Sync + 'static,
+    {
+        tokio::spawn(async move {
+            let backoff_floor = Duration::from_millis(100);
+            let backoff_ceil = Duration::from_millis(5_000);
+
+            let mut attempt: u32 = 0;
+            let mut fetch_retries: u32 = 0; // backoff count on the fetch
+
+            loop {
+                match api.fetch().await {
+                    Ok(snapshot) => {
+                        let mut map = results_for_fetch.lock().unwrap_or_else(|p| p.into_inner());
+                        for (city, temp) in snapshot {
+                            map.entry(city).or_insert(temp);
+                        }
+
+                        break; // bootstrap done
+                    }
+                    Err(e) => {
+                        eprintln!("fetch error: {e}");
                         if Self::do_backoff(
                             &mut attempt,
-                            &mut sub_retries,
-                            limits.max_subscribe_retries,
+                            &mut fetch_retries,
+                            limits.max_fetch_retries,
                             backoff_floor,
                             backoff_ceil,
                         )
                         .await
                         {
-                            eprintln!("subscribe: retry limit has been reached; stopping re-subscribe loop");
-                            break;
-                        }
-                    } else {
-                        attempt = 0;
-                        tokio::task::yield_now().await;
-                    }
-                }
-            });
-        }
-
-        // one-shot fetch: retry with bounded backoff until it succeeds; gap-fill only
-        {
-            let api_fetch = Arc::clone(&api);
-            tokio::spawn(async move {
-                let backoff_floor = Duration::from_millis(100);
-                let backoff_ceil = Duration::from_millis(5_000);
-
-                let mut attempt: u32 = 0;
-                let mut fetch_retries: u32 = 0; // backoff count on the fetch
-
-                loop {
-                    match api_fetch.fetch().await {
-                        Ok(snapshot) => {
-                            let mut map =
-                                results_for_fetch.lock().unwrap_or_else(|p| p.into_inner());
-                            for (city, temp) in snapshot {
-                                map.entry(city).or_insert(temp);
-                            }
-
-                            break; // bootstrap done
-                        }
-                        Err(e) => {
-                            eprintln!("fetch error: {e}");
-                            if Self::do_backoff(
-                                &mut attempt,
-                                &mut fetch_retries,
-                                limits.max_fetch_retries,
-                                backoff_floor,
-                                backoff_ceil,
-                            )
-                            .await
-                            {
-                                eprintln!(
-                                    "fetch: retry limit has been reached; stopping re-fetch loop"
-                                );
-                                break; // stop retrying; cache runs subscribe-only
-                            }
+                            eprintln!(
+                                "fetch: retry limit has been reached; stopping re-fetch loop"
+                            );
+                            break; // stop retrying; cache runs subscribe-only
                         }
                     }
                 }
-            });
-        }
+            }
+        });
     }
 
     #[inline]
