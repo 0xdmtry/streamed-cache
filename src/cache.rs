@@ -83,40 +83,22 @@ impl StreamCache {
                         }
                     }
 
-                    if had_error {
-                        if let Some(max) = limits.max_subscribe_retries {
-                            if sub_retries >= max {
-                                eprintln!("subscribe: retry limit has been reached ({max}); stopping re-subscribe loop");
-                                break;
-                            }
+                    if had_error || !made_progress {
+                        if Self::do_backoff(
+                            &mut attempt,
+                            &mut sub_retries,
+                            limits.max_subscribe_retries,
+                            backoff_floor,
+                            backoff_ceil,
+                        )
+                        .await
+                        {
+                            eprintln!("subscribe: retry limit has been reached; stopping re-subscribe loop");
+                            break;
                         }
-                        // back off on error regardless of progress
-                        let factor = 1u32 << attempt.min(10);
-                        let mut delay = backoff_floor.saturating_mul(factor);
-                        if delay > backoff_ceil {
-                            delay = backoff_ceil;
-                        }
-                        tokio::time::sleep(delay).await;
-                        attempt = attempt.saturating_add(1);
-                        sub_retries = sub_retries.saturating_add(1);
-                    } else if made_progress {
+                    } else {
                         attempt = 0;
                         tokio::task::yield_now().await;
-                    } else {
-                        if let Some(max) = limits.max_subscribe_retries {
-                            if sub_retries >= max {
-                                eprintln!("subscribe: retry limit has been reached ({max}); stopping re-subscribe loop");
-                                break;
-                            }
-                        }
-                        let factor = 1u32 << attempt.min(10);
-                        let mut delay = backoff_floor.saturating_mul(factor);
-                        if delay > backoff_ceil {
-                            delay = backoff_ceil;
-                        }
-                        tokio::time::sleep(delay).await;
-                        attempt = attempt.saturating_add(1);
-                        sub_retries = sub_retries.saturating_add(1);
                     }
                 }
             });
@@ -144,28 +126,54 @@ impl StreamCache {
                             break; // bootstrap done
                         }
                         Err(e) => {
-                            if let Some(max) = limits.max_fetch_retries {
-                                if fetch_retries >= max {
-                                    eprintln!("fetch: retry limit has been reached ({max}); stopping re-fetch loop");
-                                    break; // stop retrying; cache runs subscribe-only
-                                }
-                            }
-
                             eprintln!("fetch error: {e}");
-                            let factor = 1u32 << attempt.min(10);
-                            let mut delay = backoff_floor.saturating_mul(factor);
-
-                            if delay > backoff_ceil {
-                                delay = backoff_ceil;
+                            if Self::do_backoff(
+                                &mut attempt,
+                                &mut fetch_retries,
+                                limits.max_fetch_retries,
+                                backoff_floor,
+                                backoff_ceil,
+                            )
+                            .await
+                            {
+                                eprintln!(
+                                    "fetch: retry limit has been reached; stopping re-fetch loop"
+                                );
+                                break; // stop retrying; cache runs subscribe-only
                             }
-
-                            attempt = attempt.saturating_add(1);
-                            fetch_retries = fetch_retries.saturating_add(1);
-                            tokio::time::sleep(delay).await;
                         }
                     }
                 }
             });
         }
+    }
+
+    #[inline]
+    async fn do_backoff(
+        attempt: &mut u32,
+        retries: &mut u32,
+        max_retries: Option<u32>,
+        floor: Duration,
+        ceil: Duration,
+    ) -> bool {
+        if let Some(max) = max_retries {
+            if *retries >= max {
+                return true;
+            }
+        }
+
+        let a = *attempt;
+        let factor = 1u32 << a.min(10);
+        let mut delay = floor.saturating_mul(factor);
+        if delay > ceil {
+            delay = ceil;
+        }
+
+        tokio::time::sleep(delay).await;
+
+        *attempt = attempt.saturating_add(1);
+        *retries = retries.saturating_add(1);
+
+        false
     }
 }
