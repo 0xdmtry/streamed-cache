@@ -1,9 +1,8 @@
-use crate::do_backoff;
 use crate::types::RetryLimits;
+use crate::{do_backoff, Config};
 use crate::{Api, City, Temperature};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use futures::StreamExt;
 
@@ -11,12 +10,13 @@ pub fn spawn_subscribe_worker<T>(
     api: Arc<T>,
     results_for_sub: Arc<Mutex<HashMap<City, Temperature>>>,
     limits: RetryLimits,
+    cfg: Config,
 ) where
     T: Api + Send + Sync + 'static,
 {
     tokio::spawn(async move {
-        let backoff_floor = Duration::from_millis(100);
-        let backoff_ceil = Duration::from_millis(5_000);
+        let backoff_floor = cfg.backoff_floor;
+        let backoff_ceil = cfg.backoff_ceil;
 
         let mut attempt: u32 = 0;
         let mut sub_retries: u32 = 0; // count backoff events

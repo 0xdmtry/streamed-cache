@@ -1,10 +1,9 @@
 use crate::do_backoff;
 use crate::types::RetryLimits;
-use crate::{Api, City, Temperature};
+use crate::{Api, City, Config, Temperature};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tokio::sync::mpsc;
 pub fn spawn_miss_aggregator<T>(
     api: Arc<T>,
@@ -12,12 +11,13 @@ pub fn spawn_miss_aggregator<T>(
     limits: RetryLimits,
     inflight: Arc<AtomicBool>,
     mut miss_rx: mpsc::Receiver<City>,
+    cfg: Config,
 ) where
     T: Api + Send + Sync + 'static,
 {
     tokio::spawn(async move {
-        let backoff_floor = Duration::from_millis(100);
-        let backoff_ceil = Duration::from_millis(5_000);
+        let backoff_floor = cfg.backoff_floor;
+        let backoff_ceil = cfg.backoff_ceil;
 
         let mut attempt: u32 = 0;
         let mut fetch_retries: u32 = 0;

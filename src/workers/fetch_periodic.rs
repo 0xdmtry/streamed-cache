@@ -1,5 +1,5 @@
-use crate::do_backoff;
 use crate::types::RetryLimits;
+use crate::{do_backoff, Config};
 use crate::{Api, City, Temperature};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,12 +12,13 @@ pub fn spawn_periodic_fetch<T>(
     limits: RetryLimits,
     inflight: Arc<AtomicBool>,
     interval: Duration,
+    cfg: Config,
 ) where
     T: Api + Send + Sync + 'static,
 {
     tokio::spawn(async move {
-        let backoff_floor = Duration::from_millis(100);
-        let backoff_ceil = Duration::from_millis(5_000);
+        let backoff_floor = cfg.backoff_floor;
+        let backoff_ceil = cfg.backoff_ceil;
 
         let mut ticker = tokio::time::interval(interval);
 
