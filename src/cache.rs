@@ -90,12 +90,15 @@ impl StreamCache {
         map.get(key).copied()
     }
 
-    pub fn get_or_enqueue(&self, city: &str) -> Result<Temperature, City> {
-        if let Some(t) = self.get(city) {
-            Ok(t)
-        } else {
-            let _ = self.request_city(city);
-            Err(city.to_string())
+    /// Returns the temperature if present; otherwise enqueues a miss-hint and returns None
+    /// Non-blocking: miss hint is best-effort (`try_send`), ignored if the channel is full
+    pub fn get_or_enqueue(&self, city: &str) -> Option<Temperature> {
+        match self.get(city) {
+            some @ Some(_) => some,
+            None => {
+                let _ = self.request_city(city); // fire-and-forget
+                None
+            }
         }
     }
 
