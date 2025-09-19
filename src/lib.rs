@@ -7,5 +7,6 @@ pub use api::Api;
 pub use cache::StreamCache;
 pub use types::{City, Temperature};
 pub use workers::{
-    do_backoff, spawn_fetch_bootstrap, spawn_miss_aggregator, spawn_subscribe_worker,
+    do_backoff, spawn_fetch_bootstrap, spawn_miss_aggregator, spawn_periodic_fetch,
+    spawn_subscribe_worker,
 };

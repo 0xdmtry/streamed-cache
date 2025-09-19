@@ -8,8 +8,11 @@ use tokio::sync::mpsc;
 
 use crate::types::{City, RetryLimits, Temperature};
 use crate::Api;
+use std::time::Duration;
 
-use crate::workers::{spawn_fetch_bootstrap, spawn_miss_aggregator, spawn_subscribe_worker};
+use crate::workers::{
+    spawn_fetch_bootstrap, spawn_miss_aggregator, spawn_periodic_fetch, spawn_subscribe_worker,
+};
 
 pub struct StreamCache {
     pub(crate) results: Arc<Mutex<HashMap<City, Temperature>>>,
@@ -90,8 +93,16 @@ impl StreamCache {
             Arc::clone(&api),
             Arc::clone(&results_for_fetch),
             limits,
-            fetch_inflight,
+            Arc::clone(&fetch_inflight),
             miss_rx,
+        );
+
+        spawn_periodic_fetch::<T>(
+            Arc::clone(&api),
+            Arc::clone(&results_for_fetch),
+            limits,
+            Arc::clone(&fetch_inflight),
+            Duration::from_secs(60),
         );
     }
 
